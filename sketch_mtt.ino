@@ -1,225 +1,691 @@
 /*
- * ServoClicker v2 – Wemos D1 Mini
+ * ServoClicker v3 – Wemos D1 Mini / ESP8266
  *
- * Novedades:
- *   - Loop interno: el Wemos ejecuta los saltos autónomamente
- *   - Recupera config via retained message al arrancar
- *   - LWT: publica "offline" automáticamente si pierde conexión
- *   - Telemetría: publica conteo de saltos y estado del loop
+ * Mejoras implementadas:
+ *  - Arquitectura NO bloqueante (sin delay)
+ *  - Eliminado uso de String
+ *  - Reconexión MQTT no bloqueante
+ *  - Validación de parámetros
+ *  - Rate limiting comandos MQTT
+ *  - Heartbeat automático
+ *  - Telemetría avanzada
+ *  - LongJump (click sostenido)
+ *  - Protección básica del servo
+ *  - Mejor tolerancia a fallos
  *
- * Tópicos:
- *   SUB  roblox/cmd      → "jump:<speed>", "loop:on", "loop:off", "jump" (manual)
- *   SUB  roblox/config   → JSON: {"interval":1000,"speed":7}
- *   PUB  roblox/status   → "online" / "offline" (LWT)
- *   PUB  roblox/telemetry→ JSON: {"jumps":42,"looping":true,"interval":1000,"speed":5}
+ * Tópicos MQTT:
+ *
+ * SUB:
+ *   roblox/cmd
+ *      jump
+ *      jump:7
+ *      loop:on
+ *      loop:off
+ *      longjump:on
+ *      longjump:off
+ *
+ *   roblox/config
+ *      {"interval":1000,"speed":7}
+ *
+ * PUB:
+ *   roblox/status
+ *      online/offline
+ *
+ *   roblox/telemetry
+ *      JSON telemetry
  */
 
 #include <ESP8266WiFi.h>
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
 #include <Servo.h>
-#include <ArduinoJson.h>        // instalar: ArduinoJson by Benoit Blanchon
+#include <ArduinoJson.h>
 
-// ── CREDENCIALES ──────────────────────────────────────────────
-const char* ssid         = "";
-const char* wifiPassword = "";
-const char* mqtt_server  = "";
-const int   mqtt_port    = 8883;
-const char* mqtt_user    = "";
-const char* mqtt_password= "";
-// ─────────────────────────────────────────────────────────────
+//
+// ─────────────────────────────────────────────
+// CONFIG
+// ─────────────────────────────────────────────
+//
 
-// Posiciones servo
-const int POS_UP   = 0;
-const int POS_DOWN = 60;
+const char* ssid          = "";
+const char* wifiPassword  = "";
 
-// Estado interno
-int   currentSpeed    = 5;
-int   currentInterval = 1000;   // ms entre saltos
-bool  loopActive      = false;
-long  jumpCount       = 0;
-unsigned long lastJumpTime = 0;
+const char* mqtt_server   = "";
+const int   mqtt_port     = 8883;
+
+const char* mqtt_user     = "";
+const char* mqtt_password = "";
+
+//
+// ─────────────────────────────────────────────
+// MQTT TOPICS
+// ─────────────────────────────────────────────
+//
+
+const char* TOPIC_CMD       = "roblox/cmd";
+const char* TOPIC_CONFIG    = "roblox/config";
+const char* TOPIC_STATUS    = "roblox/status";
+const char* TOPIC_TELEMETRY = "roblox/telemetry";
+
+//
+// ─────────────────────────────────────────────
+// SERVO
+// ─────────────────────────────────────────────
+//
+
+const int SERVO_PIN = D5;
+
+const int POS_UP    = 0;
+const int POS_DOWN  = 60;
 
 Servo servo;
+
+//
+// ─────────────────────────────────────────────
+// ESTADO GENERAL
+// ─────────────────────────────────────────────
+//
+
+int currentSpeed    = 5;
+int currentInterval = 1000;
+
+bool loopActive     = false;
+
+unsigned long jumpCount = 0;
+
+bool servoAttached  = false;
+bool servoIsDown    = false;
+
+//
+// ─────────────────────────────────────────────
+// MAQUINA DE ESTADOS DEL SERVO
+// ─────────────────────────────────────────────
+//
+
+enum ServoState
+{
+  SERVO_IDLE,
+  SERVO_WAIT_RELEASE,
+  SERVO_HOLD
+};
+
+ServoState servoState = SERVO_IDLE;
+
+unsigned long servoActionTime    = 0;
+unsigned long servoPressDuration = 0;
+
+//
+// ─────────────────────────────────────────────
+// TIMERS
+// ─────────────────────────────────────────────
+//
+
+unsigned long lastJumpTime         = 0;
+unsigned long lastReconnectAttempt = 0;
+unsigned long lastHeartbeat        = 0;
+unsigned long lastCommandTime      = 0;
+
+//
+// ─────────────────────────────────────────────
+// MQTT
+// ─────────────────────────────────────────────
+//
+
 WiFiClientSecure espClient;
 PubSubClient client(espClient);
 
-// ── Calcular delay según velocidad ────────────────────────────
-int speedToDelay(int speed)
+//
+// ─────────────────────────────────────────────
+// SERVO HELPERS
+// ─────────────────────────────────────────────
+//
+
+void attachServo()
 {
-  if (speed < 1)  speed = 1;
-  if (speed > 10) speed = 10;
-  return 160 - (speed - 1) * 13;   // 160ms (lento) … 47ms (rápido)
+  if (!servoAttached)
+  {
+    servo.attach(SERVO_PIN);
+    servoAttached = true;
+  }
 }
 
-// ── Ejecutar un salto ─────────────────────────────────────────
-void doJump(int speed)
+void detachServo()
 {
-  int downMs = speedToDelay(speed);
-  servo.write(POS_DOWN);
-  delay(downMs);
-  servo.write(POS_UP);
-  jumpCount++;
+  if (servoAttached)
+  {
+    servo.detach();
+    servoAttached = false;
+  }
+}
 
-  Serial.print("SALTO #");
-  Serial.print(jumpCount);
-  Serial.print("  speed=");
-  Serial.print(speed);
-  Serial.print("  downMs=");
-  Serial.println(downMs);
+//
+// ─────────────────────────────────────────────
+// SPEED → DELAY
+// ─────────────────────────────────────────────
+//
+
+int speedToDelay(int speed)
+{
+  if (speed < 1) speed = 1;
+  if (speed > 10) speed = 10;
+
+  return 160 - ((speed - 1) * 13);
+}
+
+//
+// ─────────────────────────────────────────────
+// TELEMETRY
+// ─────────────────────────────────────────────
+//
+
+void publishTelemetry()
+{
+  if (!client.connected())
+    return;
+
+  StaticJsonDocument<256> doc;
+
+  doc["jumps"]     = jumpCount;
+  doc["looping"]   = loopActive;
+  doc["interval"]  = currentInterval;
+  doc["speed"]     = currentSpeed;
+  doc["hold"]      = (servoState == SERVO_HOLD);
+  doc["heap"]      = ESP.getFreeHeap();
+  doc["wifi"]      = WiFi.RSSI();
+  doc["connected"] = client.connected();
+  doc["uptime"]    = millis();
+
+  char buffer[256];
+
+  size_t len = serializeJson(doc, buffer);
+
+  bool ok = client.publish(TOPIC_TELEMETRY, buffer, len);
+
+  if (!ok)
+  {
+    Serial.println("ERROR publish telemetry");
+  }
+}
+
+//
+// ─────────────────────────────────────────────
+// SERVO ACTIONS
+// ─────────────────────────────────────────────
+//
+
+void moveServoDown()
+{
+  attachServo();
+
+  if (!servoIsDown)
+  {
+    servo.write(POS_DOWN);
+    servoIsDown = true;
+  }
+}
+
+void moveServoUp()
+{
+  attachServo();
+
+  if (servoIsDown)
+  {
+    servo.write(POS_UP);
+    servoIsDown = false;
+  }
+}
+
+//
+// ─────────────────────────────────────────────
+// START JUMP
+// ─────────────────────────────────────────────
+//
+
+void startJump(int speed)
+{
+  if (servoState != SERVO_IDLE)
+    return;
+
+  servoPressDuration = speedToDelay(speed);
+
+  moveServoDown();
+
+  servoActionTime = millis();
+
+  servoState = SERVO_WAIT_RELEASE;
+
+  Serial.print("Jump start speed=");
+  Serial.println(speed);
+}
+
+//
+// ─────────────────────────────────────────────
+// LONG JUMP
+// ─────────────────────────────────────────────
+//
+
+void startLongJump()
+{
+  moveServoDown();
+
+  servoState = SERVO_HOLD;
+
+  Serial.println("LongJump ON");
 
   publishTelemetry();
 }
 
-// ── Publicar telemetría ───────────────────────────────────────
-void publishTelemetry()
+void stopLongJump()
 {
-  StaticJsonDocument<128> doc;
-  doc["jumps"]    = jumpCount;
-  doc["looping"]  = loopActive;
-  doc["interval"] = currentInterval;
-  doc["speed"]    = currentSpeed;
+  moveServoUp();
 
-  char buf[128];
-  serializeJson(doc, buf);
-  client.publish("roblox/telemetry", buf);   // no retained, es en tiempo real
+  servoState = SERVO_IDLE;
+
+  Serial.println("LongJump OFF");
+
+  publishTelemetry();
+
+  // Opcional:
+  // detachServo();
 }
 
-// ── Parsear config JSON ────────────────────────────────────────
-void applyConfig(const String& json)
+//
+// ─────────────────────────────────────────────
+// UPDATE SERVO STATE MACHINE
+// ─────────────────────────────────────────────
+//
+
+void updateServo()
+{
+  unsigned long now = millis();
+
+  switch (servoState)
+  {
+    case SERVO_WAIT_RELEASE:
+
+      if (now - servoActionTime >= servoPressDuration)
+      {
+        moveServoUp();
+
+        servoState = SERVO_IDLE;
+
+        jumpCount++;
+
+        Serial.print("Jump complete #");
+        Serial.println(jumpCount);
+
+        publishTelemetry();
+
+        // Opcional:
+        // detachServo();
+      }
+
+      break;
+
+    case SERVO_HOLD:
+      // mantener sostenido
+      break;
+
+    case SERVO_IDLE:
+    default:
+      break;
+  }
+}
+
+//
+// ─────────────────────────────────────────────
+// CONFIG JSON
+// ─────────────────────────────────────────────
+//
+
+void applyConfig(const char* json)
 {
   StaticJsonDocument<128> doc;
+
   DeserializationError err = deserializeJson(doc, json);
-  if (err) { Serial.println("JSON inválido"); return; }
 
-  if (doc.containsKey("interval")) currentInterval = doc["interval"];
-  if (doc.containsKey("speed"))    currentSpeed    = doc["speed"];
+  if (err)
+  {
+    Serial.println("JSON invalido");
+    return;
+  }
 
-  Serial.print("Config aplicada: interval=");
+  if (doc.containsKey("interval"))
+  {
+    int val = doc["interval"];
+
+    if (val >= 50 && val <= 60000)
+    {
+      currentInterval = val;
+    }
+  }
+
+  if (doc.containsKey("speed"))
+  {
+    int val = doc["speed"];
+
+    if (val >= 1 && val <= 10)
+    {
+      currentSpeed = val;
+    }
+  }
+
+  Serial.print("Config aplicada interval=");
   Serial.print(currentInterval);
-  Serial.print("  speed=");
+
+  Serial.print(" speed=");
   Serial.println(currentSpeed);
+
+  publishTelemetry();
 }
 
-// ── Callback MQTT ──────────────────────────────────────────────
+//
+// ─────────────────────────────────────────────
+// MQTT CALLBACK
+// ─────────────────────────────────────────────
+//
+
 void callback(char* topic, byte* payload, unsigned int length)
 {
-  String msg;
-  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+  //
+  // RATE LIMIT
+  //
+
+  if (millis() - lastCommandTime < 50)
+    return;
+
+  lastCommandTime = millis();
+
+  //
+  // COPY PAYLOAD SAFE
+  //
+
+  char msg[128];
+
+  if (length >= sizeof(msg))
+  {
+    Serial.println("Payload demasiado grande");
+    return;
+  }
+
+  memcpy(msg, payload, length);
+
+  msg[length] = '\0';
+
+  //
+  // DEBUG
+  //
+
   Serial.print("[");
   Serial.print(topic);
   Serial.print("] ");
   Serial.println(msg);
 
-  String t = String(topic);
+  //
+  // CMD
+  //
 
-  if (t == "roblox/cmd")
+  if (strcmp(topic, TOPIC_CMD) == 0)
   {
-    if (msg == "jump")
-      doJump(currentSpeed);
-
-    else if (msg.startsWith("jump:"))
+    if (strcmp(msg, "jump") == 0)
     {
-      int spd = msg.substring(5).toInt();
-      doJump(spd);
+      startJump(currentSpeed);
     }
-    else if (msg == "loop:on")
+
+    else if (strncmp(msg, "jump:", 5) == 0)
+    {
+      int spd = atoi(msg + 5);
+
+      if (spd >= 1 && spd <= 10)
+      {
+        startJump(spd);
+      }
+    }
+
+    else if (strcmp(msg, "loop:on") == 0)
     {
       loopActive = true;
-      lastJumpTime = 0;    // dispara de inmediato
-      Serial.println("Loop ACTIVADO");
+
+      lastJumpTime = 0;
+
+      Serial.println("Loop ON");
+
       publishTelemetry();
     }
-    else if (msg == "loop:off")
+
+    else if (strcmp(msg, "loop:off") == 0)
     {
       loopActive = false;
-      Serial.println("Loop DESACTIVADO");
+
+      Serial.println("Loop OFF");
+
       publishTelemetry();
     }
+
+    else if (strcmp(msg, "longjump:on") == 0)
+    {
+      startLongJump();
+    }
+
+    else if (strcmp(msg, "longjump:off") == 0)
+    {
+      stopLongJump();
+    }
   }
-  else if (t == "roblox/config")
+
+  //
+  // CONFIG
+  //
+
+  else if (strcmp(topic, TOPIC_CONFIG) == 0)
   {
     applyConfig(msg);
+  }
+}
+
+//
+// ─────────────────────────────────────────────
+// MQTT RECONNECT (NON BLOCKING)
+// ─────────────────────────────────────────────
+//
+
+void mqttReconnect()
+{
+  if (client.connected())
+    return;
+
+  unsigned long now = millis();
+
+  if (now - lastReconnectAttempt < 5000)
+    return;
+
+  lastReconnectAttempt = now;
+
+  Serial.println("Intentando MQTT...");
+
+  bool ok = client.connect(
+    "WemosServo01",
+    mqtt_user,
+    mqtt_password,
+    TOPIC_STATUS,
+    1,
+    true,
+    "offline"
+  );
+
+  if (ok)
+  {
+    Serial.println("MQTT conectado");
+
+    client.publish(TOPIC_STATUS, "online", true);
+
+    client.subscribe(TOPIC_CMD);
+    client.subscribe(TOPIC_CONFIG);
+
     publishTelemetry();
   }
-}
-
-// ── Reconexión MQTT con LWT ────────────────────────────────────
-void reconnect()
-{
-  while (!client.connected())
+  else
   {
-    Serial.println("Reconectando MQTT...");
-
-    // LWT: si la conexión cae inesperadamente, HiveMQ publica "offline"
-    // retained=true → la app lo lee al suscribirse aunque el Wemos ya esté muerto
-    if (client.connect(
-          "WemosServo01",
-          mqtt_user,
-          mqtt_password,
-          "roblox/status",   // LWT topic
-          1,                 // LWT QoS
-          true,              // LWT retained
-          "offline"))        // LWT payload
-    {
-      Serial.println("MQTT conectado");
-
-      // Publicar estado online (también retained)
-      client.publish("roblox/status", "online", true);
-
-      // Suscripciones
-      client.subscribe("roblox/cmd");
-      client.subscribe("roblox/config");   // al suscribirse recibe el retained
-
-      Serial.println("Esperando config retenida...");
-    }
-    else
-    {
-      Serial.print("Error: ");
-      Serial.println(client.state());
-      delay(5000);
-    }
+    Serial.print("MQTT fallo rc=");
+    Serial.println(client.state());
   }
 }
 
-// ── Setup ──────────────────────────────────────────────────────
+//
+// ─────────────────────────────────────────────
+// WIFI
+// ─────────────────────────────────────────────
+//
+
+void connectWiFi()
+{
+  Serial.print("Conectando WiFi");
+
+  WiFi.mode(WIFI_STA);
+
+  WiFi.begin(ssid, wifiPassword);
+
+  while (WiFi.status() != WL_CONNECTED)
+  {
+    delay(500);
+
+    Serial.print(".");
+  }
+
+  Serial.println(" OK");
+
+  Serial.print("IP: ");
+  Serial.println(WiFi.localIP());
+}
+
+//
+// ─────────────────────────────────────────────
+// SETUP
+// ─────────────────────────────────────────────
+//
+
 void setup()
 {
   Serial.begin(115200);
 
-  servo.attach(D5);
-  servo.write(POS_UP);
+  attachServo();
 
-  WiFi.begin(ssid, wifiPassword);
-  Serial.print("Conectando WiFi");
-  while (WiFi.status() != WL_CONNECTED)
-  {
-    delay(500);
-    Serial.print(".");
-  }
-  Serial.println(" OK");
+  moveServoUp();
 
   espClient.setInsecure();
+
+  connectWiFi();
+
   client.setServer(mqtt_server, mqtt_port);
+
   client.setCallback(callback);
 
-  reconnect();
+  mqttReconnect();
+
+  publishTelemetry();
 }
 
-// ── Loop ───────────────────────────────────────────────────────
-void loop()
-{
-  if (!client.connected()) reconnect();
-  client.loop();
+//
+// ─────────────────────────────────────────────
+// LOOP AUTOMATICO
+// ─────────────────────────────────────────────
+//
 
-  // Loop autónomo: el Wemos ejecuta los saltos sin depender de la app
-  if (loopActive)
+void processAutoJump()
+{
+  if (!loopActive)
+    return;
+
+  if (servoState != SERVO_IDLE)
+    return;
+
+  unsigned long now = millis();
+
+  if (now - lastJumpTime >= currentInterval)
   {
-    unsigned long now = millis();
-    if (now - lastJumpTime >= (unsigned long)currentInterval)
+    lastJumpTime = now;
+
+    startJump(currentSpeed);
+  }
+}
+
+//
+// ─────────────────────────────────────────────
+// HEARTBEAT
+// ─────────────────────────────────────────────
+//
+
+void processHeartbeat()
+{
+  unsigned long now = millis();
+
+  if (now - lastHeartbeat >= 30000)
+  {
+    lastHeartbeat = now;
+
+    publishTelemetry();
+  }
+}
+
+//
+// ─────────────────────────────────────────────
+// SAFETY CHECKS
+// ─────────────────────────────────────────────
+//
+
+void safetyChecks()
+{
+  //
+  // Si WiFi cae mientras está HOLD
+  // retraer servo por seguridad
+  //
+
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    if (servoState == SERVO_HOLD)
     {
-      lastJumpTime = now;
-      doJump(currentSpeed);
+      stopLongJump();
     }
   }
+}
+
+//
+// ─────────────────────────────────────────────
+// MAIN LOOP
+// ─────────────────────────────────────────────
+//
+
+void loop()
+{
+  //
+  // MQTT
+  //
+
+  mqttReconnect();
+
+  client.loop();
+
+  //
+  // SERVO FSM
+  //
+
+  updateServo();
+
+  //
+  // AUTO LOOP
+  //
+
+  processAutoJump();
+
+  //
+  // HEARTBEAT
+  //
+
+  processHeartbeat();
+
+  //
+  // SAFETY
+  //
+
+  safetyChecks();
 }
